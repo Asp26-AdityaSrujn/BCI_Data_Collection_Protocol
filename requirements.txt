@@ -1,0 +1,12 @@
+# Core numerical & signal acquisition
+numpy>=1.24.0
+pyserial>=3.5
+pylsl>=1.16.0
+pyxdf>=1.16.0
+
+# Operator signal monitor (Screen 1)
+pyqtgraph>=0.13.3
+PyQt6>=6.5.0
+
+# Stimulus presentation & timing (Screen 2)
+psychopy>=2024.1.0

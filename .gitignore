@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+env/
+
+# Session recordings & large media (keep raw participant data out of git)
+data/
+*.xdf
+*.npy
+*.tsv
+clips/*.mp4
+clips/*.avi
+clips/*.mov
+
+# Runtime IPC / temp status files
+*_status.json
+*_cmd.json
+*.log
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
