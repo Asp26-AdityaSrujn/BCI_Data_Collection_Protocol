@@ -18,19 +18,31 @@ Two separate OS processes run simultaneously, synchronized via Lab Streaming Lay
 | File | Responsibility |
 | --- | --- |
 | `hardware_config.py` | Single source of truth for hardware constants (`TODO(hw)` placeholders) and validation helpers |
-| `config.py` | Experiment durations, monitor indices, marker codes, signal-check thresholds, and custom exceptions |
+| `emotion_config.py` | Expanded 9-class emotion taxonomy, coarse valence map, and rating marker mappings |
+| `config.py` | Experiment durations, monitor indices, marker codes (`1`–`999`), `TODO(tune)` signal thresholds, and exceptions |
 | `pre_session.py` | Pre-session hardware & signal-quality gate (serial handshake, 10 s baseline checks, `metadata.json`) |
 | `serial_reader.py` | Daemon thread reading ESP32 serial packets, converting ADC counts to µV, and pushing to LSL |
 | `lsl_relay.py` | Creates and owns `BCI_EEG` and `BCI_Markers` LSL outlets and exposes `send_marker()` |
 | `signal_monitor.py` | Separate-process PyQtGraph live monitor on Screen 1 |
-| `experiment.py` | PsychoPy stimulus protocol on Screen 2 |
-| `label_matcher.py` | Matches researcher clip labels against participant ratings (`labels_matched.csv`, `labels_all.csv`) |
-| `storage.py` | Post-session XDF validation, BIDS-EEG export, and TorchEEG `.npy` export |
+| `gestures.py` | Prompted, cued 8-gesture EMG/EOG calibration block (`GESTURE_BLOCK`, `--dry-run` capable) |
+| `attention_task.py` | 0-back / 1-back / 2-back cognitive load block (`ATTENTION_BLOCK`, `--dry-run` capable) |
+| `experiment.py` | PsychoPy stimulus protocol on Screen 2 (baselines, saccades, gestures, emotion clips, N-back, math) |
+| `label_matcher.py` | Coarse & fine label matching (`labels_matched.csv` with `coarse_match` + `fine_match`, `labels_all.csv`) |
+| `storage.py` | Post-session XDF validation, BIDS-EEG export, and TorchEEG exports (`emotion`, `gestures`, `attention`) |
 | `run_session.py` | Single entry point orchestrating the full session lifecycle |
-| `tools/measure_sample_rate.py` | Measures sustained ESP32 serial sampling rate |
-| `tools/channel_probe.py` | Identifies which serial column corresponds to each physical electrode |
-| `tools/validate_timing.py` | Measures PsychoPy `win.flip()` to LSL marker latency |
-| `tools/impedance_check.py` | Sends `IMPEDANCE_CMD` to ESP32 and prints per-channel impedance |
+| `motor_imagery/` | Standalone Graz BCI Paradigm II module (`mi_session.py`, `mi_config.py`, `mi_experiment.py`, `mi_storage.py`) |
+| `tools/` | Calibration & diagnostics (`measure_sample_rate.py`, `channel_probe.py`, `validate_timing.py`, `impedance_check.py`) |
+
+### Session Timeline (35–40 min)
+
+1. Participant info GUI + pre-session hardware/signal gate (`pre_session.py`)
+2. Opening baselines: Eyes Open (60 s) + Eyes Closed (60 s)
+3. Saccade calibration task (`C → L → C → R`, ~2 min)
+4. **Gesture calibration block** (`gestures.py` — 8 facial/ocular gestures, ~8–10 min)
+5. Emotion video clips + 15 s rating (`two_step` / `fine` / `coarse`) + rest
+6. **Attention / N-back block** (`attention_task.py` — 0-back, 1-back, 2-back, ~3 min)
+7. Math reasoning baseline (~3 min)
+8. Closing Eyes Open baseline (60 s) + post-session storage (`storage.py`)
 
 ---
 
@@ -121,17 +133,19 @@ python tools/validate_timing.py --trials 30
 
 ## Stimulus Clips Setup
 
-Place `.mp4` video clips in `clips/` alongside a `clips/manifest.csv` file:
+Place `.mp4` video clips in `clips/` alongside a `clips/manifest.csv` file using the expanded 9-class taxonomy:
 
 ```csv
-filename,researcher_label,expected_duration_s,notes
-clip_01_happy.mp4,positive,150,SEED-style positive clip
-clip_02_neutral.mp4,neutral,180,Documentary excerpt
-clip_03_sad.mp4,negative,140,
+filename,researcher_label_coarse,researcher_label_fine,expected_duration_s,notes
+clip_01_joy.mp4,positive,joy,150,SEED-style positive clip
+clip_02_neutral.mp4,neutral,neutral,180,Documentary excerpt
+clip_03_sadness.mp4,negative,sadness,140,
 ```
 
-- `researcher_label` must be one of `positive`, `neutral`, or `negative`.
-- Clips are validated during the pre-session gate; missing files or malformed rows raise `ClipManifestError`.
+- `researcher_label_coarse`: `positive`, `neutral`, or `negative`
+- `researcher_label_fine`: `neutral`, `joy`, `amusement`, `inspiration`, `tenderness`, `anger`, `fear`, `disgust`, or `sadness`
+- Legacy 3-class manifests with a single `researcher_label` column remain backward-compatible.
+- Clips are validated during the pre-session gate; missing files, invalid labels, or coarse/fine mismatches raise `ClipManifestError`.
 
 ---
 
@@ -163,6 +177,24 @@ python run_session.py --sub 01 --ses 1 --port COM3 --single-screen
 - `A` — Abort with clean save (`EXP_ABORT`, saves partial session)
 - `O` — Override a failed pre-session check (logs `HARDWARE_OVERRIDE`)
 
+### Standalone Dry-Run Testing (No Hardware Required)
+
+```bash
+python emotion_config.py --dry-run
+python label_matcher.py --dry-run
+python gestures.py --dry-run --fast
+python attention_task.py --dry-run --trials 4
+```
+
+### Standalone Motor Imagery Session (`motor_imagery/`)
+
+Motor imagery (Graz BCI Paradigm II, `C3`/`C4`/`Cz`) is completely separate from `run_session.py`. See [motor_imagery/README.md](motor_imagery/README.md) for electrode setup and usage:
+
+```bash
+python motor_imagery/mi_session.py --subject 01 --session 1 --dry-run
+python motor_imagery/mi_session.py --subject 01 --session 1
+```
+
 ---
 
 ## Output Format
@@ -175,12 +207,23 @@ data/sub-{ID}/ses-{N}/
   sub-{ID}_ses-{N}_task-emotion_events.tsv
   sub-{ID}_ses-{N}_eeg.json
   sub-{ID}_ses-{N}_metadata.json
-  sub-{ID}_ses-{N}_labels_matched.csv
+  sub-{ID}_ses-{N}_labels_matched.csv        # includes coarse_match + fine_match
   sub-{ID}_ses-{N}_labels_all.csv
   torcheeg_export/
-    data.npy          # shape: (n_matched_clips, n_samples_per_clip, n_channels)
-    labels.npy        # shape: (n_matched_clips,) -> 0=neutral, 1=positive, 2=negative
+    data.npy                                 # legacy coarse export
+    labels.npy
     subject_info.json
+    emotion/
+      data.npy                               # (n_matched, n_samples, n_channels)
+      labels_coarse.npy                      # 0=neutral, 1=positive, 2=negative
+      labels_fine.npy                        # 0..8 fine emotion index
+      subject_info.json
+    gestures/<gesture_name>/
+      data.npy                               # (n_trials, n_samples_action_window, n_channels)
+      labels.npy                             # gesture index 0..7
+    attention/
+      data.npy                               # (n_total_trials, n_samples_per_trial, n_channels)
+      labels.npy                             # N-back level (0, 1, 2)
 ```
 
-Only clips where `researcher_label == subject_label` (case-insensitive) are included in `labels_matched.csv` and `torcheeg_export/`. All clips remain preserved in the `.xdf` recording and `labels_all.csv`.
+Matching follows `CONFIG.label_match_mode` (`"coarse"` or `"fine"`), while `labels_matched.csv` always records both `coarse_match` and `fine_match`. All clips remain preserved in the `.xdf` recording and `labels_all.csv`.
