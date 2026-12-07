@@ -54,6 +54,11 @@ from config import (
     SerialParseError,
     StorageWriteError,
 )
+from emotion_config import (
+    COARSE_MAP,
+    is_valid_coarse_label,
+    is_valid_fine_label,
+)
 import hardware_config as hw
 from hardware_config import FirmwareNotReadyError
 
@@ -305,28 +310,57 @@ def validate_clip_manifest(cfg: ExperimentConfig = CONFIG) -> List[Dict[str, Any
             if reader.fieldnames is None:
                 raise ClipManifestError(f"Manifest '{manifest_path}' is empty.")
             fieldnames_lower = {name.strip().lower(): name for name in reader.fieldnames}
-            if "filename" not in fieldnames_lower or "researcher_label" not in fieldnames_lower:
+            has_new_cols = (
+                "researcher_label_coarse" in fieldnames_lower
+                and "researcher_label_fine" in fieldnames_lower
+            )
+            has_legacy_col = "researcher_label" in fieldnames_lower
+            if "filename" not in fieldnames_lower or (not has_new_cols and not has_legacy_col):
                 raise ClipManifestError(
-                    f"Manifest '{manifest_path}' must contain columns "
-                    f"'filename' and 'researcher_label'. Found: {reader.fieldnames}"
+                    f"Manifest '{manifest_path}' must contain 'filename' and both "
+                    f"'researcher_label_coarse' & 'researcher_label_fine' "
+                    f"(or legacy 'researcher_label'). Found: {reader.fieldnames}"
                 )
             fn_col = fieldnames_lower["filename"]
-            lbl_col = fieldnames_lower["researcher_label"]
 
             entries: List[Dict[str, Any]] = []
             for row_idx, row in enumerate(reader, start=2):
                 filename = (row.get(fn_col) or "").strip()
-                label = (row.get(lbl_col) or "").strip().lower()
                 if not filename:
                     raise ClipManifestError(
                         f"Manifest '{manifest_path}' row {row_idx}: empty 'filename'."
                     )
-                if label not in EMOTION_LABEL_TO_INT:
-                    raise ClipManifestError(
-                        f"Manifest '{manifest_path}' row {row_idx} ('{filename}'): "
-                        f"invalid researcher_label '{label}'. Allowed: "
-                        f"{sorted(EMOTION_LABEL_TO_INT.keys())}."
-                    )
+                if has_new_cols:
+                    coarse_lbl = (row.get(fieldnames_lower["researcher_label_coarse"]) or "").strip().lower()
+                    fine_lbl = (row.get(fieldnames_lower["researcher_label_fine"]) or "").strip().lower()
+                    if not is_valid_coarse_label(coarse_lbl):
+                        raise ClipManifestError(
+                            f"Manifest '{manifest_path}' row {row_idx} ('{filename}'): "
+                            f"invalid researcher_label_coarse '{coarse_lbl}'. "
+                            f"Allowed: {sorted(EMOTION_LABEL_TO_INT.keys())}."
+                        )
+                    if not is_valid_fine_label(fine_lbl):
+                        raise ClipManifestError(
+                            f"Manifest '{manifest_path}' row {row_idx} ('{filename}'): "
+                            f"invalid researcher_label_fine '{fine_lbl}'. "
+                            f"Allowed: {sorted(COARSE_MAP.keys())}."
+                        )
+                    if COARSE_MAP[fine_lbl] != coarse_lbl:
+                        raise ClipManifestError(
+                            f"Manifest '{manifest_path}' row {row_idx} ('{filename}'): "
+                            f"researcher_label_fine '{fine_lbl}' maps to '{COARSE_MAP[fine_lbl]}', "
+                            f"not '{coarse_lbl}'."
+                        )
+                else:
+                    coarse_lbl = (row.get(fieldnames_lower["researcher_label"]) or "").strip().lower()
+                    if not is_valid_coarse_label(coarse_lbl):
+                        raise ClipManifestError(
+                            f"Manifest '{manifest_path}' row {row_idx} ('{filename}'): "
+                            f"invalid researcher_label '{coarse_lbl}'. Allowed: "
+                            f"{sorted(EMOTION_LABEL_TO_INT.keys())}."
+                        )
+                    fine_lbl = "neutral" if coarse_lbl == "neutral" else ""
+
                 clip_path = Path(cfg.clips_dir) / filename
                 if not clip_path.is_file():
                     raise ClipManifestError(
@@ -337,7 +371,9 @@ def validate_clip_manifest(cfg: ExperimentConfig = CONFIG) -> List[Dict[str, Any
                     {
                         "filename": filename,
                         "path": str(clip_path),
-                        "researcher_label": label,
+                        "researcher_label": coarse_lbl,
+                        "researcher_label_coarse": coarse_lbl,
+                        "researcher_label_fine": fine_lbl,
                         "expected_duration_s": (
                             float(row[fieldnames_lower["expected_duration_s"]])
                             if "expected_duration_s" in fieldnames_lower

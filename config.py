@@ -11,7 +11,7 @@ Inputs:
     None (defaults defined here; runtime overrides such as `--single-screen`
     or participant/session IDs are applied to the `CONFIG` instance by
     `run_session.py` or `pre_session.py`).
-
+ 
 Outputs:
     `CONFIG` (singleton `ExperimentConfig` dataclass), `MARKERS` (event code
     registry), and pipeline exception classes imported across all modules.
@@ -206,9 +206,20 @@ class MarkerCodes:
     CLIP_END_BASE: int = 200       # Video clip offset: 200 + clip_index
 
     RATING_START: int = 300            # Emotion self-report rating screen onset
-    RATING_SUBMIT_POSITIVE: int = 301  # Participant submitted "Positive"
-    RATING_SUBMIT_NEUTRAL: int = 302   # Participant submitted "Neutral"
-    RATING_SUBMIT_NEGATIVE: int = 303  # Participant submitted "Negative"
+    RATING_SUBMIT_POSITIVE: int = 301  # Legacy coarse: Participant submitted "Positive"
+    RATING_SUBMIT_NEUTRAL: int = 302   # Legacy coarse: Participant submitted "Neutral"
+    RATING_SUBMIT_NEGATIVE: int = 303  # Legacy coarse: Participant submitted "Negative"
+
+    # Expanded 9-class emotion rating markers (replace 301/302/303 in fine/two_step)
+    RATING_NEUTRAL: int = 310      # Participant selected Neutral
+    RATING_JOY: int = 321          # Participant selected Joy (positive)
+    RATING_AMUSEMENT: int = 322    # Participant selected Amusement (positive)
+    RATING_INSPIRATION: int = 323  # Participant selected Inspiration (positive)
+    RATING_TENDERNESS: int = 324   # Participant selected Tenderness (positive)
+    RATING_ANGER: int = 331        # Participant selected Anger (negative)
+    RATING_FEAR: int = 332         # Participant selected Fear (negative)
+    RATING_DISGUST: int = 333      # Participant selected Disgust (negative)
+    RATING_SADNESS: int = 334      # Participant selected Sadness (negative)
 
     MATH_START: int = 400          # Math reasoning baseline block start
     MATH_TRIAL_ONSET: int = 401    # Individual arithmetic trial onset (ORed w/ high byte)
@@ -218,6 +229,48 @@ class MarkerCodes:
     BLINK_FLAG: int = 500          # Operator/monitor blink event marker
     PAUSE_START: int = 600         # Operator paused experiment (P key)
     PAUSE_END: int = 601           # Operator resumed experiment (P key)
+
+    # Gesture calibration block markers (700–733)
+    GESTURE_BLOCK_START: int = 700  # Gesture calibration block start
+    GESTURE_BLOCK_END: int = 701    # Gesture calibration block end
+    JAW_CLENCH_CUE: int = 710       # Cue: clench both teeth firmly
+    JAW_CLENCH_REST: int = 711      # Rest after JAW_CLENCH
+    BLINK_SINGLE_CUE: int = 720     # Cue: single natural blink
+    BLINK_SINGLE_REST: int = 721    # Rest after BLINK_SINGLE
+    BLINK_STRONG_CUE: int = 722     # Cue: single hard, deliberate blink
+    BLINK_STRONG_REST: int = 723    # Rest after BLINK_STRONG
+    BLINK_LEFT_CUE: int = 724       # Cue: blink left eye only
+    BLINK_LEFT_REST: int = 725      # Rest after BLINK_LEFT
+    BLINK_RIGHT_CUE: int = 726      # Cue: blink right eye only
+    BLINK_RIGHT_REST: int = 727     # Rest after BLINK_RIGHT
+    BLINK_DOUBLE_CUE: int = 728     # Cue: two rapid blinks in <500 ms
+    BLINK_DOUBLE_REST: int = 729    # Rest after BLINK_DOUBLE
+    JAW_LEFT_CUE: int = 730         # Cue: slide lower jaw to the left
+    JAW_LEFT_REST: int = 731        # Rest after JAW_LEFT
+    JAW_RIGHT_CUE: int = 732        # Cue: slide lower jaw to the right
+    JAW_RIGHT_REST: int = 733       # Rest after JAW_RIGHT
+
+    # Attention / N-back block markers (800–831)
+    ATTENTION_BLOCK_START: int = 800  # N-back block start (high byte = N level 0/1/2)
+    ATTENTION_BLOCK_END: int = 801    # N-back block end (high byte = N level 0/1/2)
+    NBACK_TRIAL_ONSET: int = 810      # N-back trial onset (high=N, mid/low packed via helper)
+    NBACK_RESPONSE: int = 820         # N-back SPACE response (high=1 correct, 0 incorrect)
+    NBACK_REST_START: int = 830       # Inter-block N-back rest start
+    NBACK_REST_END: int = 831         # Inter-block N-back rest end
+
+    # Motor Imagery standalone module markers (900–931, Graz BCI Paradigm II)
+    MI_SESSION_START: int = 900       # Standalone MI session start
+    MI_SESSION_END: int = 901         # Standalone MI session end
+    MI_FIXATION: int = 910            # MI trial t=0 fixation cross
+    MI_CUE_LEFT: int = 911            # MI cue: left hand arrow
+    MI_CUE_RIGHT: int = 912           # MI cue: right hand arrow
+    MI_CUE_FEET: int = 913            # MI cue: feet arrow
+    MI_CUE_REST_CLASS: int = 914      # MI cue: rest class
+    MI_IMAGINATION_START: int = 920   # MI 4 s imagination window start (t=2 s)
+    MI_IMAGINATION_END: int = 921     # MI 4 s imagination window end (t=6 s)
+    MI_REST_START: int = 930          # MI inter-run rest start
+    MI_REST_END: int = 931            # MI inter-run rest end
+
     HARDWARE_OVERRIDE: int = 999   # Operator overrode a failed pre-session check
 
 
@@ -250,6 +303,70 @@ def encode_math_marker(base_code: int, correct_choice_idx: int) -> int:
     if not (0 <= correct_choice_idx <= 255):
         raise ValueError(f"correct_choice_idx must fit in 1 byte (0..255), got {correct_choice_idx}")
     return (int(correct_choice_idx) << 16) | int(base_code)
+
+
+def encode_nback_marker(base_code: int, high_val: int, is_target: int = 0) -> int:
+    """
+    Pack N-back metadata into an int32 marker without colliding with base codes
+    (800–831):
+      - `ATTENTION_BLOCK_START` / `END` (800/801): `(n_level << 16) | base_code`
+      - `NBACK_TRIAL_ONSET` (810): `(n_level << 16) | (is_target << 12) | 810`
+      - `NBACK_RESPONSE` (820): `(is_correct << 16) | 820`
+    """
+    return (int(high_val) << 16) | ((int(is_target) & 0x1) << 12) | int(base_code)
+
+
+# =============================================================================
+# TUNABLE PHYSIOLOGICAL SIGNAL THRESHOLDS (DISPLAY / OFFLINE REFERENCE ONLY)
+# =============================================================================
+# Hard constraint: These thresholds are used ONLY for display/flagging in
+# `signal_monitor.py` or offline analysis; they NEVER gate, skip, or modify
+# recorded EEG/EMG/EOG samples.
+
+# TODO(tune): Calibrate BLINK_THRESHOLD_UV after first participant session.
+# Physiological basis: Vertical corneo-retinal dipole rotation during an eye
+# blink produces a sharp positive deflection at prefrontal AF7/AF8 sites.
+# Typical range in literature: 50–120 µV (measured at Fp1/Fp2/AF7/AF8).
+# Units: microvolts (µV)
+# If too high: genuine soft/natural blinks go unflagged in monitor display.
+# If too low: large alpha/slow-wave drifts or eye saccades cause false flags.
+BLINK_THRESHOLD_UV: float = 75.0
+
+# TODO(tune): Calibrate BLINK_STRONG_THRESHOLD after first participant session.
+# Physiological basis: Deliberate forceful orbicularis oculi contraction yields
+# larger EOG + superimposed periorbital EMG bursts than natural blinks.
+# Typical range in literature: 120–250 µV.
+# Units: microvolts (µV)
+# If too high: deliberate strong blinks are indistinguishable from normal blinks.
+# If too low: normal natural blinks are misflagged as strong blinks.
+BLINK_STRONG_THRESHOLD: float = 150.0
+
+# TODO(tune): Calibrate BLINK_ASYMMETRY_RATIO after first participant session.
+# Physiological basis: Monocular (left-only or right-only) wink/blink produces
+# higher amplitude on the ipsilateral prefrontal electrode (AF7 vs AF8).
+# Typical range in literature: 1.3–2.0x ratio.
+# Units: dimensionless amplitude ratio (max(AF7, AF8) / min(AF7, AF8))
+# If too high: unilateral blinks fail to register as asymmetric.
+# If too low: normal bilateral blinks with slight cap asymmetry trigger L/R.
+BLINK_ASYMMETRY_RATIO: float = 1.5
+
+# TODO(tune): Calibrate JAW_CLENCH_THRESHOLD_UV after first participant session.
+# Physiological basis: Temporalis/masseter contraction generates broadband
+# high-frequency EMG (50–200 Hz) picked up strongly at TP7/TP8.
+# Typical range in literature: 60–200 µV peak/RMS depending on clench force.
+# Units: microvolts (µV)
+# If too high: mild jaw clenches are missed by the monitor indicator.
+# If too low: swallowing, speaking, or facial tension triggers false clenches.
+JAW_CLENCH_THRESHOLD_UV: float = 100.0
+
+# TODO(tune): Calibrate JAW_ASYMMETRY_RATIO after first participant session.
+# Physiological basis: Lateral jaw excursion (left/right) recruits ipsilateral
+# temporalis and lateral pterygoid muscles asymmetrically at TP7 vs TP8.
+# Typical range in literature: 1.3–2.2x EMG amplitude ratio.
+# Units: dimensionless ratio (TP7 / TP8 or TP8 / TP7)
+# If too high: subtle lateral jaw slides appear symmetric.
+# If too low: bilateral jaw clenches with minor bite asymmetry trigger L/R.
+JAW_ASYMMETRY_RATIO: float = 1.5
 
 
 # =============================================================================
@@ -459,12 +576,59 @@ class ExperimentConfig:
     monitor_red_mains_ratio: float = 6.0
     monitor_yellow_clipping_fraction: float = 0.002
 
-    # Automatic blink detection threshold on AF7/AF8 (deflection in µV) for
-    # triggering BLINK_FLAG(500) during monitoring/saccades (read-only; never
-    # alters saved EEG samples).
-    # Units: microvolts (µV); Acceptable range: 40.0 to 150.0 µV.
-    blink_threshold_uv: float = 75.0
+    # Automatic blink/jaw detection thresholds (display/flagging only — NEVER
+    # alters or gates saved EEG samples).
+    # TODO(tune): Calibrate all five values below after first session.
+    blink_threshold_uv: float = BLINK_THRESHOLD_UV
+    blink_strong_threshold_uv: float = BLINK_STRONG_THRESHOLD
+    blink_asymmetry_ratio: float = BLINK_ASYMMETRY_RATIO
+    jaw_clench_threshold_uv: float = JAW_CLENCH_THRESHOLD_UV
+    jaw_asymmetry_ratio: float = JAW_ASYMMETRY_RATIO
     eog_channels: tuple[str, ...] = ("AF7", "AF8")
+
+    # -------------------------------------------------------------------------
+    # Gesture calibration block parameters (gestures.py)
+    # -------------------------------------------------------------------------
+    # Number of repeated trials per gesture type (8 gestures total).
+    # Units: integer trials; Acceptable: 10–20 (shorten first if session > 40 min).
+    gesture_n_trials: int = 15
+    # Duration of the "NOW" action window per trial.
+    # Units: seconds (s); Acceptable: 1.5–3.0 s.
+    gesture_action_s: float = 2.0
+    # Duration of the inter-trial "Rest" window.
+    # Units: seconds (s); Acceptable: 1.5–3.0 s.
+    gesture_rest_s: float = 2.0
+    # Rest duration between different gesture types.
+    # Units: seconds (s); Acceptable: 5.0–15.0 s.
+    gesture_inter_type_s: float = 10.0
+    # Instruction screen duration before each gesture type begins.
+    gesture_ready_s: float = 2.0
+    # Pre-cue fixation cross duration per trial.
+    gesture_fixation_s: float = 1.0
+
+    # -------------------------------------------------------------------------
+    # Attention / N-back block parameters (attention_task.py)
+    # -------------------------------------------------------------------------
+    # Sequence of N-back difficulty levels.
+    nback_levels: list[int] = field(default_factory=lambda: [0, 1, 2])
+    # Number of consonant trials per N-back block.
+    nback_trials_per_block: int = 20
+    # Target match rate for 1-back and 2-back (0.25 = 5 targets out of 20).
+    nback_target_rate: float = 0.25
+    # Letter stimulus display duration in milliseconds.
+    nback_stim_on_ms: int = 500
+    # Blank inter-stimulus interval in milliseconds (500 + 1500 = 2000 ms trial).
+    nback_isi_ms: int = 1500
+    # Rest duration between N-back difficulty blocks.
+    nback_rest_s: float = 15.0
+
+    # -------------------------------------------------------------------------
+    # Emotion taxonomy & rating modes (emotion_config.py / experiment.py)
+    # -------------------------------------------------------------------------
+    # Rating UI mode: "coarse" (3 buttons), "fine" (3x3 grid), or "two_step" (default).
+    emotion_rating_mode: str = "two_step"
+    # Label matching mode for TorchEEG export: "coarse" | "fine".
+    label_match_mode: str = "coarse"
 
     # -------------------------------------------------------------------------
     # TorchEEG export parameters

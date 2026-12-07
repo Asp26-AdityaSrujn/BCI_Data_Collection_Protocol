@@ -60,6 +60,13 @@ from config import (
     VideoDecodeError,
     encode_math_marker,
 )
+from attention_task import run_attention_block
+from emotion_config import (
+    COARSE_TO_FINE_OPTIONS,
+    FINE_LABELS,
+    FINE_LABEL_TO_MARKER,
+)
+from gestures import run_gesture_block
 from lsl_relay import LSLRelay, lsl_now
 from signal_monitor import command_file_for_status
 
@@ -590,7 +597,9 @@ class ExperimentSession:
             return {
                 "clip_index": clip_idx,
                 "filename": filename,
-                "researcher_label": clip_meta["researcher_label"],
+                "researcher_label": clip_meta.get("researcher_label_coarse", clip_meta.get("researcher_label", "")),
+                "researcher_label_coarse": clip_meta.get("researcher_label_coarse", clip_meta.get("researcher_label", "")),
+                "researcher_label_fine": clip_meta.get("researcher_label_fine", ""),
                 "onset_lsl": onset_lsl,
                 "offset_lsl": offset_lsl,
                 "subject_marker_code": None,
@@ -617,7 +626,9 @@ class ExperimentSession:
         return {
             "clip_index": clip_idx,
             "filename": filename,
-            "researcher_label": clip_meta["researcher_label"],
+            "researcher_label": clip_meta.get("researcher_label_coarse", clip_meta.get("researcher_label", "")),
+            "researcher_label_coarse": clip_meta.get("researcher_label_coarse", clip_meta.get("researcher_label", "")),
+            "researcher_label_fine": clip_meta.get("researcher_label_fine", ""),
             "onset_lsl": onset_lsl,
             "offset_lsl": offset_lsl,
             "subject_marker_code": subj_code,
@@ -632,36 +643,63 @@ class ExperimentSession:
             self.cfg.status_file_path, phase="RATING", clip=clip_tag, paused=False
         )
         min_frames = self._seconds_to_frames(self.cfg.rating_min_s)
+        mode = (self.cfg.emotion_rating_mode or "two_step").strip().lower()
+        if mode not in ("coarse", "fine", "two_step"):
+            mode = "two_step"
 
         title = psy_visual.TextStim(
             self.win,
-            text="How did that video clip make you feel?\nClick a button or press 1, 2, or 3.",
-            pos=(0, 5.0),
+            text="How did that video clip make you feel?",
+            pos=(0, 6.2),
             color=[1, 1, 1],
             height=0.95,
             wrapWidth=26,
         )
 
-        btn_specs = [
-            ("Positive [1]", "positive", (-7.5, 0.5)),
-            ("Neutral [2]", "neutral", (0.0, 0.5)),
-            ("Negative [3]", "negative", (7.5, 0.5)),
+        # Prebuild coarse (3 buttons), fine (3x3 grid), and two-step subcategory buttons
+        coarse_specs = [
+            ("Positive [1]", "positive", (-7.5, 1.0)),
+            ("Neutral [2]", "neutral", (0.0, 1.0)),
+            ("Negative [3]", "negative", (7.5, 1.0)),
         ]
-        buttons = []
-        for label_txt, key_lbl, pos in btn_specs:
+        coarse_buttons = []
+        for label_txt, key_lbl, pos in coarse_specs:
             box = psy_visual.Rect(
-                self.win,
-                width=6.2,
-                height=2.4,
-                pos=pos,
-                fillColor=[-0.25, -0.25, -0.25],
-                lineColor=[0.9, 0.9, 0.9],
-                lineWidth=2,
+                self.win, width=6.2, height=2.2, pos=pos,
+                fillColor=[-0.25, -0.25, -0.25], lineColor=[0.9, 0.9, 0.9], lineWidth=2,
+            )
+            lbl = psy_visual.TextStim(self.win, text=label_txt, pos=pos, color=[1, 1, 1], height=0.82)
+            coarse_buttons.append((box, lbl, key_lbl))
+
+        fine_buttons = []
+        for idx, fine_lbl in enumerate(FINE_LABELS):
+            col = idx % 3
+            row = idx // 3
+            pos = ((col - 1) * 7.2, 2.8 - row * 2.5)
+            box = psy_visual.Rect(
+                self.win, width=6.2, height=1.9, pos=pos,
+                fillColor=[-0.25, -0.25, -0.25], lineColor=[0.9, 0.9, 0.9], lineWidth=2,
             )
             lbl = psy_visual.TextStim(
-                self.win, text=label_txt, pos=pos, color=[1, 1, 1], height=0.85
+                self.win, text=f"{fine_lbl.title()} [{idx + 1}]", pos=pos, color=[1, 1, 1], height=0.75
             )
-            buttons.append((box, lbl, key_lbl))
+            fine_buttons.append((box, lbl, fine_lbl))
+
+        subcat_buttons_by_coarse: Dict[str, List[tuple[Any, Any, str]]] = {}
+        for coarse_key in ("positive", "negative"):
+            opts = COARSE_TO_FINE_OPTIONS[coarse_key]
+            btns = []
+            for idx, fine_lbl in enumerate(opts):
+                pos = (-9.0 + idx * 6.0, 1.0)
+                box = psy_visual.Rect(
+                    self.win, width=5.4, height=2.2, pos=pos,
+                    fillColor=[-0.25, -0.25, -0.25], lineColor=[0.9, 0.9, 0.9], lineWidth=2,
+                )
+                lbl = psy_visual.TextStim(
+                    self.win, text=f"{fine_lbl.title()} [{idx + 1}]", pos=pos, color=[1, 1, 1], height=0.72
+                )
+                btns.append((box, lbl, fine_lbl))
+            subcat_buttons_by_coarse[coarse_key] = btns
 
         arousal_slider = None
         arousal_prompt = None
@@ -669,7 +707,7 @@ class ExperimentSession:
             arousal_prompt = psy_visual.TextStim(
                 self.win,
                 text="Arousal intensity (1 = Calm, 9 = Very Intense):",
-                pos=(0, -3.2),
+                pos=(0, -4.2),
                 color=[1, 1, 1],
                 height=0.75,
             )
@@ -677,8 +715,8 @@ class ExperimentSession:
                 self.win,
                 ticks=list(range(1, 10)),
                 labels=[str(i) for i in range(1, 10)],
-                pos=(0, -4.8),
-                size=(16.0, 0.9),
+                pos=(0, -5.6),
+                size=(16.0, 0.8),
                 granularity=1,
                 style="rating",
                 color=[1, 1, 1],
@@ -687,14 +725,16 @@ class ExperimentSession:
         timer_txt = psy_visual.TextStim(
             self.win,
             text="",
-            pos=(0, -7.2),
+            pos=(0, -7.6),
             color=[0.85, 0.85, 0.85],
-            height=0.75,
+            height=0.72,
         )
 
         mouse = psy_event.Mouse(win=self.win)
         psy_event.clearEvents()
+        selected_coarse: Optional[str] = None
         selected_label: Optional[str] = None
+        step = 1
         frame_idx = 0
         onset_sent = False
 
@@ -709,28 +749,69 @@ class ExperimentSession:
             else:
                 timer_txt.text = (
                     f"Selected: {selected_label.upper() if selected_label else '—'}  "
-                    "— Click a button or press 1/2/3 to submit"
+                    "— Click a button or press number key to submit"
                 )
 
-            # Handle keyboard 1/2/3
-            keys = psy_event.getKeys(keyList=["1", "2", "3", "escape"])
+            keys = psy_event.getKeys(keyList=["1", "2", "3", "4", "5", "6", "7", "8", "9", "escape"])
             if "escape" in keys:
                 raise SessionAbortedError("Escape pressed on rating screen.")
-            key_map = {"1": "positive", "2": "neutral", "3": "negative"}
-            for k in keys:
-                if k in key_map:
-                    selected_label = key_map[k]
 
-            # Handle mouse click on buttons
-            for box, _lbl, key_lbl in buttons:
-                if mouse.isPressedIn(box):
-                    selected_label = key_lbl
+            if mode == "coarse":
+                active_buttons = coarse_buttons
+                key_map = {"1": "positive", "2": "neutral", "3": "negative"}
+                for k in keys:
+                    if k in key_map:
+                        selected_label = key_map[k]
+                for box, _lbl, key_lbl in active_buttons:
+                    if mouse.isPressedIn(box):
+                        selected_label = key_lbl
+            elif mode == "fine":
+                active_buttons = fine_buttons
+                key_map = {str(i + 1): lbl for i, lbl in enumerate(FINE_LABELS)}
+                for k in keys:
+                    if k in key_map:
+                        selected_label = key_map[k]
+                for box, _lbl, key_lbl in active_buttons:
+                    if mouse.isPressedIn(box):
+                        selected_label = key_lbl
+            else:  # two_step
+                if step == 1:
+                    active_buttons = coarse_buttons
+                    key_map = {"1": "positive", "2": "neutral", "3": "negative"}
+                    chosen = None
+                    for k in keys:
+                        if k in key_map:
+                            chosen = key_map[k]
+                    for box, _lbl, key_lbl in active_buttons:
+                        if mouse.isPressedIn(box):
+                            chosen = key_lbl
+                    if chosen == "neutral":
+                        selected_coarse = "neutral"
+                        selected_label = "neutral"
+                    elif chosen in ("positive", "negative"):
+                        selected_coarse = chosen
+                        selected_label = None
+                        step = 2
+                        psy_event.clearEvents()
+                else:
+                    assert selected_coarse in subcat_buttons_by_coarse
+                    active_buttons = subcat_buttons_by_coarse[selected_coarse]
+                    opts = COARSE_TO_FINE_OPTIONS[selected_coarse]
+                    key_map = {str(i + 1): lbl for i, lbl in enumerate(opts)}
+                    for k in keys:
+                        if k in key_map:
+                            selected_label = key_map[k]
+                    for box, _lbl, key_lbl in active_buttons:
+                        if mouse.isPressedIn(box):
+                            selected_label = key_lbl
+
+            for box, _lbl, key_lbl in active_buttons:
                 box.fillColor = (
                     [-0.1, 0.35, -0.1] if selected_label == key_lbl else [-0.25, -0.25, -0.25]
                 )
 
             title.draw()
-            for box, lbl, _key_lbl in buttons:
+            for box, lbl, _key_lbl in active_buttons:
                 box.draw()
                 lbl.draw()
             if arousal_slider is not None and arousal_prompt is not None:
@@ -757,8 +838,11 @@ class ExperimentSession:
         if arousal_slider is not None and arousal_slider.getRating() is not None:
             arousal_val = int(round(float(arousal_slider.getRating())))
 
-        submit_code = RATING_LABEL_TO_MARKER[selected_label]
-        # Marker 301/302/303: RATING_SUBMIT after rating screen completion
+        if mode == "coarse":
+            submit_code = RATING_LABEL_TO_MARKER[selected_label]
+        else:
+            submit_code = FINE_LABEL_TO_MARKER[selected_label]
+        # Marker 301-303 (coarse) or 310/321-334 (fine/two_step): RATING_SUBMIT
         self.relay.send_marker(
             submit_code,
             timestamp=lsl_now(),
@@ -916,16 +1000,47 @@ class ExperimentSession:
             # 7d. Saccade task (~2 min)
             self._run_saccade_task()
 
-            # 7e. Emotion video clips loop
+            # 7e. GESTURE_BLOCK (~8-10 min)
+            run_gesture_block(
+                win=self.win,
+                send_marker_fn=lambda code, note: self.relay.send_marker(
+                    code, timestamp=lsl_now(), note=note
+                ),
+                frame_rate_hz=self.refresh_hz,
+                cfg=self.cfg,
+                status_fn=lambda phase, clip: _write_status_file(
+                    self.cfg.status_file_path, phase=phase, clip=clip, paused=False
+                ),
+                poll_controls_fn=lambda: self._check_interrupts_and_pause("GESTURE_BLOCK", "—"),
+                psy_visual=psy_visual,
+            )
+
+            # 7f. Emotion video clips loop
             total_clips = len(self.clips_manifest)
             for clip_meta in self.clips_manifest:
                 rec = self._play_single_clip(clip_meta, total_clips)
                 self.clip_records.append(rec)
 
-            # 7f. Math reasoning baseline (~3 min)
+            # 7g. ATTENTION_BLOCK (~3 min N-back)
+            run_attention_block(
+                win=self.win,
+                send_marker_fn=lambda code, note: self.relay.send_marker(
+                    code, timestamp=lsl_now(), note=note
+                ),
+                frame_rate_hz=self.refresh_hz,
+                cfg=self.cfg,
+                status_fn=lambda phase, clip: _write_status_file(
+                    self.cfg.status_file_path, phase=phase, clip=clip, paused=False
+                ),
+                poll_controls_fn=lambda: self._check_interrupts_and_pause("ATTENTION_BLOCK", "—"),
+                psy_visual=psy_visual,
+                psy_event=psy_event,
+            )
+
+            # 7h. Math reasoning baseline (~3 min)
             self._run_math_baseline()
 
-            # 7g. Closing Baseline EO (60 s)
+            # 7i. Closing Baseline EO (60 s)
             self._run_fixation(
                 self.cfg.baseline2_eo_s,
                 phase="BASELINE2_EO",

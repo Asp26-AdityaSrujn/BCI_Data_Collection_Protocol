@@ -61,6 +61,12 @@ from config import (
     StorageWriteError,
 )
 import hardware_config as hw
+from emotion_config import (
+    COARSE_LABEL_INDEX,
+    FINE_LABEL_INDEX,
+    resolve_coarse_label,
+)
+from gestures import GESTURE_BY_CUE_MARKER, GESTURE_SPECS
 from label_matcher import SUBJECT_MAP, process_session_labels
 
 try:
@@ -521,6 +527,28 @@ def _marker_code_to_trial_type(code: int) -> str:
         return "PAUSE_START"
     if code == MARKERS.PAUSE_END:
         return "PAUSE_END"
+    if code == MARKERS.GESTURE_BLOCK_START:
+        return "GESTURE_BLOCK_START"
+    if code == MARKERS.GESTURE_BLOCK_END:
+        return "GESTURE_BLOCK_END"
+    if code in GESTURE_BY_CUE_MARKER:
+        return f"GESTURE_CUE_{GESTURE_BY_CUE_MARKER[code].name}"
+    for gspec in GESTURE_SPECS:
+        if code == gspec.rest_marker:
+            return f"GESTURE_REST_{gspec.name}"
+    base = code & 0xFFF
+    if base == MARKERS.ATTENTION_BLOCK_START:
+        return "ATTENTION_BLOCK_START"
+    if base == MARKERS.ATTENTION_BLOCK_END:
+        return "ATTENTION_BLOCK_END"
+    if base == MARKERS.NBACK_TRIAL_ONSET:
+        return "NBACK_TRIAL_ONSET"
+    if base == MARKERS.NBACK_RESPONSE:
+        return "NBACK_RESPONSE"
+    if code == MARKERS.NBACK_REST_START:
+        return "NBACK_REST_START"
+    if code == MARKERS.NBACK_REST_END:
+        return "NBACK_REST_END"
     if code == MARKERS.HARDWARE_OVERRIDE:
         return "HARDWARE_OVERRIDE"
     return f"MARKER_{code}"
@@ -738,6 +766,238 @@ def export_torcheeg(
     }
 
 
+def export_torcheeg_emotion(
+    *,
+    eeg_stream: Optional[Dict[str, Any]],
+    matched_rows: Sequence[Dict[str, Any]],
+    out_dir: Path,
+    participant_id: str,
+    session_num: str | int,
+    channels: Sequence[str],
+    sample_rate_hz: float,
+    samples_per_clip: Optional[int] = CONFIG.torcheeg_samples_per_clip,
+) -> Dict[str, Any]:
+    """
+    Export matched emotion epochs to `torcheeg_export/emotion/`:
+      - `data.npy`          shape `(n_matched, n_samples, n_channels)`
+      - `labels_coarse.npy` shape `(n_matched,)` values `0/1/2`
+      - `labels_fine.npy`   shape `(n_matched,)` values `0..8` (`-1` if legacy 3-class)
+      - `subject_info.json`
+    """
+    emotion_dir = out_dir / "emotion"
+    emotion_dir.mkdir(parents=True, exist_ok=True)
+    n_channels = len(channels)
+
+    raw_segments: List[np.ndarray] = []
+    coarse_ints: List[int] = []
+    fine_ints: List[int] = []
+    exported_clips: List[Dict[str, Any]] = []
+
+    if eeg_stream is not None and len(eeg_stream.get("time_stamps", [])) > 0:
+        eeg_ts = np.asarray(eeg_stream["time_stamps"], dtype=np.float64)
+        eeg_data = np.asarray(eeg_stream["time_series"], dtype=np.float32)
+
+        for row in matched_rows:
+            onset = row.get("onset_lsl")
+            offset = row.get("offset_lsl")
+            if onset in ("", None) or offset in ("", None):
+                continue
+            i0 = int(np.searchsorted(eeg_ts, float(onset), side="left"))
+            i1 = int(np.searchsorted(eeg_ts, float(offset), side="right"))
+            seg = eeg_data[i0:i1, :n_channels]
+            if len(seg) == 0:
+                continue
+
+            c_lbl = (row.get("researcher_label_coarse") or resolve_coarse_label(row.get("researcher_label")) or "neutral").lower()
+            f_lbl = (row.get("researcher_label_fine") or "").lower()
+            c_int = COARSE_LABEL_INDEX.get(c_lbl, 0)
+            f_int = FINE_LABEL_INDEX.get(f_lbl, -1)
+
+            raw_segments.append(seg)
+            coarse_ints.append(c_int)
+            fine_ints.append(f_int)
+            exported_clips.append(
+                {
+                    "clip_index": int(row["clip_index"]),
+                    "filename": row["filename"],
+                    "coarse_label": c_lbl,
+                    "fine_label": f_lbl,
+                    "coarse_int": c_int,
+                    "fine_int": f_int,
+                    "raw_sample_count": int(len(seg)),
+                }
+            )
+
+    if raw_segments:
+        target_len = (
+            int(samples_per_clip)
+            if samples_per_clip is not None
+            else min(len(seg) for seg in raw_segments)
+        )
+        uniform = np.zeros((len(raw_segments), target_len, n_channels), dtype=np.float32)
+        for idx, seg in enumerate(raw_segments):
+            take = min(len(seg), target_len)
+            uniform[idx, :take, :] = seg[:take, :]
+        coarse_arr = np.asarray(coarse_ints, dtype=np.int64)
+        fine_arr = np.asarray(fine_ints, dtype=np.int64)
+    else:
+        target_len = int(samples_per_clip or 0)
+        uniform = np.zeros((0, target_len, n_channels), dtype=np.float32)
+        coarse_arr = np.zeros((0,), dtype=np.int64)
+        fine_arr = np.zeros((0,), dtype=np.int64)
+
+    np.save(emotion_dir / "data.npy", uniform)
+    np.save(emotion_dir / "labels_coarse.npy", coarse_arr)
+    np.save(emotion_dir / "labels_fine.npy", fine_arr)
+    (emotion_dir / "subject_info.json").write_text(
+        json.dumps(
+            {
+                "participant_id": str(participant_id),
+                "session_num": str(session_num),
+                "channels": list(channels),
+                "sample_rate_hz": float(sample_rate_hz),
+                "coarse_mapping": COARSE_LABEL_INDEX,
+                "fine_mapping": FINE_LABEL_INDEX,
+                "shape": list(uniform.shape),
+                "clips": exported_clips,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "emotion_dir": emotion_dir,
+        "shape": tuple(uniform.shape),
+        "n_matched": int(uniform.shape[0]),
+    }
+
+
+def export_torcheeg_gestures(
+    *,
+    eeg_stream: Optional[Dict[str, Any]],
+    marker_events: Sequence[Dict[str, Any]],
+    out_dir: Path,
+    channels: Sequence[str],
+    sample_rate_hz: float,
+    action_s: float = CONFIG.gesture_action_s,
+) -> Dict[str, Any]:
+    """
+    Export raw gesture epochs to `torcheeg_export/gestures/<gesture_name>/`:
+      - `data.npy`   shape `(n_trials, n_samples_per_action_window, n_channels)`
+      - `labels.npy` shape `(n_trials,)` — all same value, gesture index `0..7`
+    """
+    gestures_root = out_dir / "gestures"
+    gestures_root.mkdir(parents=True, exist_ok=True)
+    n_channels = len(channels)
+    target_len = max(1, int(round(float(action_s) * float(sample_rate_hz))))
+
+    sorted_events = sorted(marker_events, key=lambda e: float(e.get("timestamp_lsl", 0.0)))
+    trials_by_name: Dict[str, List[Tuple[float, float]]] = {s.name: [] for s in GESTURE_SPECS}
+
+    active_spec = None
+    active_cue_ts: Optional[float] = None
+    for ev in sorted_events:
+        code = int(ev["code"])
+        ts = float(ev["timestamp_lsl"])
+        if code in GESTURE_BY_CUE_MARKER:
+            active_spec = GESTURE_BY_CUE_MARKER[code]
+            active_cue_ts = ts
+        elif active_spec is not None and active_cue_ts is not None and code == active_spec.rest_marker:
+            trials_by_name[active_spec.name].append((active_cue_ts, ts))
+            active_spec = None
+            active_cue_ts = None
+
+    has_eeg = eeg_stream is not None and len(eeg_stream.get("time_stamps", [])) > 0
+    eeg_ts = np.asarray(eeg_stream["time_stamps"], dtype=np.float64) if has_eeg else np.zeros((0,), dtype=np.float64)
+    eeg_data = np.asarray(eeg_stream["time_series"], dtype=np.float32) if has_eeg else np.zeros((0, n_channels), dtype=np.float32)
+
+    summary: Dict[str, int] = {}
+    for spec in GESTURE_SPECS:
+        g_dir = gestures_root / spec.name
+        g_dir.mkdir(parents=True, exist_ok=True)
+        windows = trials_by_name[spec.name]
+        epochs: List[np.ndarray] = []
+        if has_eeg:
+            for t0, t1 in windows:
+                i0 = int(np.searchsorted(eeg_ts, t0, side="left"))
+                i1 = int(np.searchsorted(eeg_ts, min(t1, t0 + float(action_s)), side="right"))
+                seg = eeg_data[i0:i1, :n_channels]
+                if len(seg) == 0:
+                    continue
+                buf = np.zeros((target_len, n_channels), dtype=np.float32)
+                take = min(len(seg), target_len)
+                buf[:take, :] = seg[:take, :]
+                epochs.append(buf)
+        data_arr = (
+            np.stack(epochs, axis=0)
+            if epochs
+            else np.zeros((0, target_len, n_channels), dtype=np.float32)
+        )
+        labels_arr = np.full((data_arr.shape[0],), spec.index, dtype=np.int64)
+        np.save(g_dir / "data.npy", data_arr)
+        np.save(g_dir / "labels.npy", labels_arr)
+        summary[spec.name] = int(data_arr.shape[0])
+
+    return {"gestures_dir": gestures_root, "counts": summary}
+
+
+def export_torcheeg_attention(
+    *,
+    eeg_stream: Optional[Dict[str, Any]],
+    marker_events: Sequence[Dict[str, Any]],
+    out_dir: Path,
+    channels: Sequence[str],
+    sample_rate_hz: float,
+    trial_duration_s: float = (CONFIG.nback_stim_on_ms + CONFIG.nback_isi_ms) / 1000.0,
+) -> Dict[str, Any]:
+    """
+    Export raw N-back attention epochs to `torcheeg_export/attention/`:
+      - `data.npy`   shape `(n_total_trials, n_samples_per_trial, n_channels)`
+      - `labels.npy` shape `(n_total_trials,)` — values `0, 1, 2` (N level)
+    """
+    attn_dir = out_dir / "attention"
+    attn_dir.mkdir(parents=True, exist_ok=True)
+    n_channels = len(channels)
+    target_len = max(1, int(round(float(trial_duration_s) * float(sample_rate_hz))))
+
+    has_eeg = eeg_stream is not None and len(eeg_stream.get("time_stamps", [])) > 0
+    eeg_ts = np.asarray(eeg_stream["time_stamps"], dtype=np.float64) if has_eeg else np.zeros((0,), dtype=np.float64)
+    eeg_data = np.asarray(eeg_stream["time_series"], dtype=np.float32) if has_eeg else np.zeros((0, n_channels), dtype=np.float32)
+
+    epochs: List[np.ndarray] = []
+    n_levels: List[int] = []
+    for ev in sorted(marker_events, key=lambda e: float(e.get("timestamp_lsl", 0.0))):
+        code = int(ev["code"])
+        if (code & 0xFFF) == MARKERS.NBACK_TRIAL_ONSET and has_eeg:
+            n_level = (code >> 16) & 0xFF
+            t0 = float(ev["timestamp_lsl"])
+            t1 = t0 + float(trial_duration_s)
+            i0 = int(np.searchsorted(eeg_ts, t0, side="left"))
+            i1 = int(np.searchsorted(eeg_ts, t1, side="right"))
+            seg = eeg_data[i0:i1, :n_channels]
+            if len(seg) == 0:
+                continue
+            buf = np.zeros((target_len, n_channels), dtype=np.float32)
+            take = min(len(seg), target_len)
+            buf[:take, :] = seg[:take, :]
+            epochs.append(buf)
+            n_levels.append(int(n_level))
+
+    data_arr = (
+        np.stack(epochs, axis=0)
+        if epochs
+        else np.zeros((0, target_len, n_channels), dtype=np.float32)
+    )
+    labels_arr = np.asarray(n_levels, dtype=np.int64)
+    np.save(attn_dir / "data.npy", data_arr)
+    np.save(attn_dir / "labels.npy", labels_arr)
+    return {
+        "attention_dir": attn_dir,
+        "shape": tuple(data_arr.shape),
+        "n_trials": int(data_arr.shape[0]),
+    }
+
+
 # =============================================================================
 # FULL POST-SESSION PACKAGING WITH EMERGENCY SAVE FALLBACK
 # =============================================================================
@@ -837,6 +1097,32 @@ def finalize_session_storage(
             sample_rate_hz=fs,
             samples_per_clip=cfg.torcheeg_samples_per_clip,
         )
+        emotion_res = export_torcheeg_emotion(
+            eeg_stream=eeg_stream,
+            matched_rows=label_res["matched_rows"],
+            out_dir=target_dir / "torcheeg_export",
+            participant_id=sub,
+            session_num=ses,
+            channels=active_channels,
+            sample_rate_hz=fs,
+            samples_per_clip=cfg.torcheeg_samples_per_clip,
+        )
+        gestures_res = export_torcheeg_gestures(
+            eeg_stream=eeg_stream,
+            marker_events=effective_markers,
+            out_dir=target_dir / "torcheeg_export",
+            channels=active_channels,
+            sample_rate_hz=fs,
+            action_s=cfg.gesture_action_s,
+        )
+        attention_res = export_torcheeg_attention(
+            eeg_stream=eeg_stream,
+            marker_events=effective_markers,
+            out_dir=target_dir / "torcheeg_export",
+            channels=active_channels,
+            sample_rate_hz=fs,
+            trial_duration_s=(cfg.nback_stim_on_ms + cfg.nback_isi_ms) / 1000.0,
+        )
         return {
             "output_dir": target_dir,
             "xdf_path": target_xdf,
@@ -844,6 +1130,9 @@ def finalize_session_storage(
             "eeg_json_path": sidecar_path,
             "labels": label_res,
             "torcheeg": torcheeg_res,
+            "torcheeg_emotion": emotion_res,
+            "torcheeg_gestures": gestures_res,
+            "torcheeg_attention": attention_res,
             "n_eeg_samples": xdf_info["n_eeg_samples"],
             "n_markers": xdf_info["n_markers"],
             "emergency_save": target_dir == emergency_dir,
